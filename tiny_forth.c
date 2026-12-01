@@ -382,6 +382,85 @@ static bool vm_run(VM *vm, size_t start_ip) {
     return false;
 }
 
+static void disassemble_word(const VM *vm, int widx) {
+    const Word *w = &vm->dict[widx];
+    if (w->is_prim) {
+        printf("\033[1;33m[PRIMITIVE]\033[0m %s%s (C native)\n",
+               w->name, w->immediate ? " [IMMEDIATE]" : "");
+        return;
+    }
+
+    /* Kelimenin bitis adresini bul: sonraki kullanici kelimesinin baslangici veya vm->here */
+    size_t end_addr = vm->here;
+    for (size_t i = (size_t)widx + 1; i < vm->dict_count; i++) {
+        if (!vm->dict[i].is_prim && vm->dict[i].code_addr > w->code_addr) {
+            end_addr = vm->dict[i].code_addr;
+            break;
+        }
+    }
+
+    printf("\033[1;36m: %s\033[0m  (code_addr: %04zu .. %04zu)\n", w->name, w->code_addr, end_addr);
+    size_t ip = w->code_addr;
+    while (ip < end_addr) {
+        size_t addr = ip;
+        OpCode op = (OpCode)vm->code[ip++];
+        printf("  [%04zu] ", addr);
+        switch (op) {
+            case OP_NOP:  printf("OP_NOP\n"); break;
+            case OP_HALT: printf("OP_HALT\n"); break;
+            case OP_RET:  printf("OP_RET\n"); break;
+            case OP_DO:   printf("OP_DO\n"); break;
+            case OP_LIT: {
+                cell_t val = vm->code[ip++];
+                printf("OP_LIT   %lld (0x%llx)\n", (long long)val, (unsigned long long)val);
+                break;
+            }
+            case OP_PRIM: {
+                int idx = (int)vm->code[ip++];
+                printf("OP_PRIM  %s\n", (idx >= 0 && (size_t)idx < vm->dict_count) ? vm->dict[idx].name : "?");
+                break;
+            }
+            case OP_CALL: {
+                int idx = (int)vm->code[ip++];
+                printf("OP_CALL  %s (@%04zu)\n",
+                       (idx >= 0 && (size_t)idx < vm->dict_count) ? vm->dict[idx].name : "?",
+                       (idx >= 0 && (size_t)idx < vm->dict_count) ? vm->dict[idx].code_addr : 0);
+                break;
+            }
+            case OP_TAIL: {
+                size_t target = (size_t)vm->code[ip++];
+                const char *tname = "?";
+                for (size_t i = 0; i < vm->dict_count; i++) {
+                    if (!vm->dict[i].is_prim && vm->dict[i].code_addr == target) {
+                        tname = vm->dict[i].name;
+                        break;
+                    }
+                }
+                printf("\033[1;32mOP_TAIL\033[0m  -> [%04zu] (%s)  ; TCO jump\n", target, tname);
+                break;
+            }
+            case OP_JMP: {
+                size_t target = (size_t)vm->code[ip++];
+                printf("OP_JMP   -> [%04zu]\n", target);
+                break;
+            }
+            case OP_JZ: {
+                size_t target = (size_t)vm->code[ip++];
+                printf("OP_JZ    -> [%04zu]\n", target);
+                break;
+            }
+            case OP_LOOP: {
+                size_t target = (size_t)vm->code[ip++];
+                printf("OP_LOOP  -> [%04zu]\n", target);
+                break;
+            }
+            default:
+                printf("UNKNOWN  (%lld)\n", (long long)op);
+                break;
+        }
+    }
+}
+
 static bool parse_number(const char *tok, cell_t *out) {
     if (!tok || !*tok) return false;
     char *end = NULL;
@@ -442,6 +521,27 @@ static bool vm_eval_line(VM *vm, const char *line) {
             p++;
         }
         tok[tlen] = '\0';
+
+        /* Bytecode Disassembler: SEE <kelime> */
+        if (strcasecmp(tok, "SEE") == 0) {
+            while (*p && isspace((unsigned char)*p)) p++;
+            char name[MAX_WORD_LEN];
+            size_t nlen = 0;
+            while (*p && !isspace((unsigned char)*p)) {
+                if (nlen + 1 < sizeof(name)) name[nlen++] = *p;
+                p++;
+            }
+            name[nlen] = '\0';
+            if (nlen == 0) { vm_error(vm, "Expected word name after SEE"); return false; }
+            int idx = find_word(vm, name);
+            if (idx < 0) {
+                fprintf(stderr, "\033[1;31m[ERR]\033[0m SEE: Unknown word '%s'\n", name);
+                vm->had_error = true;
+                return false;
+            }
+            disassemble_word(vm, idx);
+            continue;
+        }
 
         if (strcmp(tok, ":") == 0) {
             while (*p && isspace((unsigned char)*p)) p++;
