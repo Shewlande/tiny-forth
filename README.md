@@ -1,6 +1,13 @@
 # tiny-forth
 
-Zero-dependency C11 **64-bit Dual-Stack Bytecode VM & Interactive Forth Compiler** featuring dictionary-based compilation, **Peephole Bytecode Optimizer** (constant folding, strength reduction, redundant stack-op elimination), `RECURSE` with automatic **Tail-Call Optimization (`OP_TAIL`)**, built-in **Bytecode Disassembler (`SEE`)**, backpatched control structures (`IF..ELSE..THEN`, `BEGIN..UNTIL`, `DO..LOOP`), and linear RAM addressing (`VARIABLE`, `ALLOT`, `@`, `!`).
+Hardened, zero-dependency C11 **64-bit Dual-Stack Bytecode VM & Interactive Forth Compiler**.
+
+## Features
+- **Dedicated Control-Flow Stack & Atomic Rollback**: Prevents out-of-bounds backpatching and automatically rolls back dictionary/code state on compile errors.
+- **Peephole Bytecode Optimizer**: Compile-time constant folding, strength reduction, and redundant stack-op elimination.
+- **Tail-Call Optimization (`OP_TAIL`) & `RECURSE`**: Constant-space deep recursion with return-stack safety guards.
+- **UB & `SIGFPE` Hardened Arithmetic**: Safe `INT64_MIN / -1` handling, `uint64_t` wrap-around semantics, IP bounds checks, and infinite-loop step limits.
+- **Built-in Disassembler (`SEE`)**: Inspects compiled bytecode and jump targets live.
 
 ## Build & Verify
 
