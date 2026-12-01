@@ -57,6 +57,7 @@ struct VM {
 
     bool   compiling;
     size_t current_word_idx;
+    size_t opt_floor;       /* Sollama/etiket siniri: peephole bu adresin oncesine dokunmaz */
     size_t last_call_pos;   /* TCO analizi icin son uretilen OP_CALL adresi */
     bool   has_last_call;
     bool   had_error;
@@ -93,6 +94,8 @@ static inline bool rpop(VM *vm, cell_t *out) {
     *out = vm->rstack[--vm->rsp];
     return true;
 }
+
+static void peephole_optimize(VM *vm);
 
 static size_t emit(VM *vm, cell_t val) {
     if (vm->here >= CODE_MEM_SIZE) { vm_error(vm, "Code memory exhausted"); return 0; }
@@ -242,6 +245,92 @@ static bool prim_words(VM *vm) {
     return true;
 }
 
+static void peephole_optimize(VM *vm) {
+    if (!vm->compiling) return;
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        size_t len = vm->here - vm->opt_floor;
+
+        /* 1. Constant Folding: [OP_LIT a] [OP_LIT b] [OP_PRIM op] -> [OP_LIT (a op b)] */
+        if (len >= 6) {
+            size_t base = vm->here - 6;
+            if (vm->code[base] == OP_LIT && vm->code[base + 2] == OP_LIT && vm->code[base + 4] == OP_PRIM) {
+                cell_t a = vm->code[base + 1];
+                cell_t b = vm->code[base + 3];
+                int widx = (int)vm->code[base + 5];
+                PrimFn fn = vm->dict[widx].prim;
+                bool folded = true;
+                cell_t res = 0;
+
+                if      (fn == prim_add) res = a + b;
+                else if (fn == prim_sub) res = a - b;
+                else if (fn == prim_mul) res = a * b;
+                else if (fn == prim_div && b != 0) res = a / b;
+                else if (fn == prim_mod && b != 0) res = a % b;
+                else if (fn == prim_and) res = a & b;
+                else if (fn == prim_or)  res = a | b;
+                else if (fn == prim_xor) res = a ^ b;
+                else if (fn == prim_eq)  res = (a == b) ? -1 : 0;
+                else if (fn == prim_lt)  res = (a < b)  ? -1 : 0;
+                else if (fn == prim_gt)  res = (a > b)  ? -1 : 0;
+                else folded = false;
+
+                if (folded) {
+                    vm->code[base] = OP_LIT;
+                    vm->code[base + 1] = res;
+                    vm->here = base + 2;
+                    changed = true;
+                    continue;
+                }
+            }
+        }
+
+        /* 2. Identity & Strength Reduction: [OP_LIT k] [OP_PRIM op] */
+        if (len >= 4) {
+            size_t base = vm->here - 4;
+            if (vm->code[base] == OP_LIT && vm->code[base + 2] == OP_PRIM) {
+                cell_t k = vm->code[base + 1];
+                PrimFn fn = vm->dict[(int)vm->code[base + 3]].prim;
+
+                if (k == 0 && (fn == prim_add || fn == prim_sub || fn == prim_or || fn == prim_xor)) {
+                    vm->here = base;
+                    changed = true;
+                    continue;
+                }
+                if (k == 1 && (fn == prim_mul || fn == prim_div)) {
+                    vm->here = base;
+                    changed = true;
+                    continue;
+                }
+                if (k == 2 && fn == prim_mul) {
+                    int dup_idx = find_word(vm, "DUP");
+                    int add_idx = find_word(vm, "+");
+                    if (dup_idx >= 0 && add_idx >= 0) {
+                        vm->code[base]     = OP_PRIM;
+                        vm->code[base + 1] = dup_idx;
+                        vm->code[base + 2] = OP_PRIM;
+                        vm->code[base + 3] = add_idx;
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+
+            /* 3. Redundant Stack Ops: [DUP DROP] veya [SWAP SWAP] -> NOP */
+            if (vm->code[base] == OP_PRIM && vm->code[base + 2] == OP_PRIM) {
+                PrimFn f1 = vm->dict[(int)vm->code[base + 1]].prim;
+                PrimFn f2 = vm->dict[(int)vm->code[base + 3]].prim;
+                if ((f1 == prim_dup && f2 == prim_drop) || (f1 == prim_swap && f2 == prim_swap)) {
+                    vm->here = base;
+                    changed = true;
+                    continue;
+                }
+            }
+        }
+    }
+}
+
 /* --- IMMEDIATE DERLEYICI KELIMELERI (RECURSE + TCO DAHIL) --- */
 static bool imm_recurse(VM *vm) {
     if (!vm->compiling) { vm_error(vm, "RECURSE outside definition"); return false; }
@@ -270,6 +359,7 @@ static bool imm_if(VM *vm) {
     if (!vm->compiling) { vm_error(vm, "IF outside definition"); return false; }
     emit(vm, OP_JZ);
     size_t patch_addr = emit(vm, 0);
+    vm->opt_floor = vm->here;
     return dpush(vm, (cell_t)patch_addr);
 }
 static bool imm_else(VM *vm) {
@@ -279,6 +369,7 @@ static bool imm_else(VM *vm) {
     emit(vm, OP_JMP);
     size_t else_patch = emit(vm, 0);
     vm->code[if_patch] = (cell_t)vm->here;
+    vm->opt_floor = vm->here;
     return dpush(vm, (cell_t)else_patch);
 }
 static bool imm_then(VM *vm) {
@@ -286,10 +377,12 @@ static bool imm_then(VM *vm) {
     cell_t patch_addr;
     if (!dpop(vm, &patch_addr)) return false;
     vm->code[patch_addr] = (cell_t)vm->here;
+    vm->opt_floor = vm->here;
     return true;
 }
 static bool imm_begin(VM *vm) {
     if (!vm->compiling) { vm_error(vm, "BEGIN outside definition"); return false; }
+    vm->opt_floor = vm->here;
     return dpush(vm, (cell_t)vm->here);
 }
 static bool imm_until(VM *vm) {
@@ -303,6 +396,7 @@ static bool imm_until(VM *vm) {
 static bool imm_do(VM *vm) {
     if (!vm->compiling) { vm_error(vm, "DO outside definition"); return false; }
     emit(vm, OP_DO);
+    vm->opt_floor = vm->here;
     return dpush(vm, (cell_t)vm->here);
 }
 static bool imm_loop(VM *vm) {
@@ -557,6 +651,7 @@ static bool vm_eval_line(VM *vm, const char *line) {
             if (idx < 0) return false;
             vm->current_word_idx = (size_t)idx;
             vm->compiling = true;
+            vm->opt_floor = vm->here;
             vm->has_last_call = false;
             continue;
         }
@@ -590,6 +685,7 @@ static bool vm_eval_line(VM *vm, const char *line) {
                 if (w->is_prim) {
                     emit(vm, OP_PRIM);
                     emit(vm, widx);
+                    peephole_optimize(vm);
                 } else {
                     emit_call(vm, widx);
                 }
