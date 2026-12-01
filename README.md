@@ -1,8 +1,8 @@
 # tiny-forth
 
-Zero-dependency C11 **64-bit Dual-Stack Bytecode VM & Interactive Forth Compiler** featuring dictionary-based compilation, backpatched control structures (`IF..ELSE..THEN`, `BEGIN..UNTIL`, `DO..LOOP`), and linear RAM addressing (`VARIABLE`, `ALLOT`, `@`, `!`).
+Zero-dependency C11 **64-bit Dual-Stack Bytecode VM & Interactive Forth Compiler** featuring dictionary-based compilation, `RECURSE` with automatic **Tail-Call Optimization (`OP_TAIL`)**, backpatched control structures (`IF..ELSE..THEN`, `BEGIN..UNTIL`, `DO..LOOP`), and linear RAM addressing (`VARIABLE`, `ALLOT`, `@`, `!`).
 
-## Build & Run
+## Build & Verify
 
     make
     ./tiny-forth --self-test

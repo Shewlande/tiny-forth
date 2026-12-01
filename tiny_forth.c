@@ -19,6 +19,7 @@ typedef enum {
     OP_LIT,       /* Sonraki hucredeki sabiti stack ustune it */
     OP_PRIM,      /* Yerlesik C fonksiyonunu cagir */
     OP_CALL,      /* Kullanici tanimli bytecode kelimesini cagir */
+    OP_TAIL,      /* Tail-Call Optimization: Return stack kullanmadan hedef adrese sicra */
     OP_RET,       /* Alt programdan don */
     OP_JMP,       /* Kosulsuz sicrama */
     OP_JZ,        /* Stack ustu 0 ise sicra */
@@ -56,6 +57,8 @@ struct VM {
 
     bool   compiling;
     size_t current_word_idx;
+    size_t last_call_pos;   /* TCO analizi icin son uretilen OP_CALL adresi */
+    bool   has_last_call;
     bool   had_error;
 };
 
@@ -95,7 +98,15 @@ static size_t emit(VM *vm, cell_t val) {
     if (vm->here >= CODE_MEM_SIZE) { vm_error(vm, "Code memory exhausted"); return 0; }
     size_t addr = vm->here;
     vm->code[vm->here++] = val;
+    vm->has_last_call = false;
     return addr;
+}
+
+static void emit_call(VM *vm, int widx) {
+    size_t pos = emit(vm, OP_CALL);
+    emit(vm, (cell_t)widx);
+    vm->last_call_pos = pos;
+    vm->has_last_call = true;
 }
 
 static void str_upper(char *dst, const char *src, size_t max_len) {
@@ -231,13 +242,30 @@ static bool prim_words(VM *vm) {
     return true;
 }
 
-/* --- IMMEDIATE DERLEYICI KELIMELERI --- */
-static bool imm_semicolon(VM *vm) {
-    if (!vm->compiling) { vm_error(vm, "';' outside definition"); return false; }
-    emit(vm, OP_RET);
-    vm->compiling = false;
+/* --- IMMEDIATE DERLEYICI KELIMELERI (RECURSE + TCO DAHIL) --- */
+static bool imm_recurse(VM *vm) {
+    if (!vm->compiling) { vm_error(vm, "RECURSE outside definition"); return false; }
+    emit_call(vm, (int)vm->current_word_idx);
     return true;
 }
+
+static bool imm_semicolon(VM *vm) {
+    if (!vm->compiling) { vm_error(vm, "';' outside definition"); return false; }
+
+    /* Tail-Call Optimization (TCO): Son komut OP_CALL ise Return Stack itmeden OP_TAIL yap */
+    if (vm->has_last_call && vm->last_call_pos + 2 == vm->here &&
+        vm->code[vm->last_call_pos] == OP_CALL) {
+        int target_widx = (int)vm->code[vm->last_call_pos + 1];
+        vm->code[vm->last_call_pos] = OP_TAIL;
+        vm->code[vm->last_call_pos + 1] = (cell_t)vm->dict[target_widx].code_addr;
+    }
+    emit(vm, OP_RET);
+
+    vm->compiling = false;
+    vm->has_last_call = false;
+    return true;
+}
+
 static bool imm_if(VM *vm) {
     if (!vm->compiling) { vm_error(vm, "IF outside definition"); return false; }
     emit(vm, OP_JZ);
@@ -308,6 +336,11 @@ static bool vm_run(VM *vm, size_t start_ip) {
                 ip = vm->dict[widx].code_addr;
                 break;
             }
+            case OP_TAIL: {
+                /* Return stack itmeden mevcut cagrinin donus adresini koruyarak sicra */
+                ip = (size_t)vm->code[ip];
+                break;
+            }
             case OP_RET: {
                 cell_t ret_ip;
                 if (!rpop(vm, &ret_ip)) return false;
@@ -372,7 +405,6 @@ static bool vm_eval_line(VM *vm, const char *line) {
         while (*p && isspace((unsigned char)*p)) p++;
         if (!*p) break;
 
-        /* Satir yorumu (\) veya parantez yorumu ( ... ) */
         if (*p == '\\' && (p[1] == ' ' || isspace((unsigned char)p[1]))) break;
         if (*p == '(' && (p[1] == ' ' || isspace((unsigned char)p[1]))) {
             p++;
@@ -381,7 +413,6 @@ static bool vm_eval_line(VM *vm, const char *line) {
             continue;
         }
 
-        /* String yazdirma: ." metin" */
         if (p[0] == '.' && p[1] == '"' && (p[2] == ' ' || isspace((unsigned char)p[2]))) {
             p += 2;
             if (*p == ' ') p++;
@@ -412,7 +443,6 @@ static bool vm_eval_line(VM *vm, const char *line) {
         }
         tok[tlen] = '\0';
 
-        /* Yeni kelime tanimi: : ISIM ... ; */
         if (strcmp(tok, ":") == 0) {
             while (*p && isspace((unsigned char)*p)) p++;
             char name[MAX_WORD_LEN];
@@ -427,10 +457,10 @@ static bool vm_eval_line(VM *vm, const char *line) {
             if (idx < 0) return false;
             vm->current_word_idx = (size_t)idx;
             vm->compiling = true;
+            vm->has_last_call = false;
             continue;
         }
 
-        /* Degisken tanimi: VARIABLE X */
         if (strcasecmp(tok, "VARIABLE") == 0) {
             while (*p && isspace((unsigned char)*p)) p++;
             char name[MAX_WORD_LEN];
@@ -457,8 +487,12 @@ static bool vm_eval_line(VM *vm, const char *line) {
         if (widx >= 0) {
             Word *w = &vm->dict[widx];
             if (vm->compiling && !w->immediate) {
-                emit(vm, w->is_prim ? OP_PRIM : OP_CALL);
-                emit(vm, widx);
+                if (w->is_prim) {
+                    emit(vm, OP_PRIM);
+                    emit(vm, widx);
+                } else {
+                    emit_call(vm, widx);
+                }
             } else if (w->is_prim) {
                 if (!w->prim(vm)) return false;
             } else {
@@ -494,43 +528,44 @@ static bool vm_eval_line(VM *vm, const char *line) {
 
 static void vm_init(VM *vm) {
     memset(vm, 0, sizeof(*vm));
-    add_word(vm, "+",      true, false, prim_add,    0);
-    add_word(vm, "-",      true, false, prim_sub,    0);
-    add_word(vm, "*",      true, false, prim_mul,    0);
-    add_word(vm, "/",      true, false, prim_div,    0);
-    add_word(vm, "MOD",    true, false, prim_mod,    0);
-    add_word(vm, "DUP",    true, false, prim_dup,    0);
-    add_word(vm, "DROP",   true, false, prim_drop,   0);
-    add_word(vm, "SWAP",   true, false, prim_swap,   0);
-    add_word(vm, "OVER",   true, false, prim_over,   0);
-    add_word(vm, "ROT",    true, false, prim_rot,    0);
-    add_word(vm, "=",      true, false, prim_eq,     0);
-    add_word(vm, "<",      true, false, prim_lt,     0);
-    add_word(vm, ">",      true, false, prim_gt,     0);
-    add_word(vm, "AND",    true, false, prim_and,    0);
-    add_word(vm, "OR",     true, false, prim_or,     0);
-    add_word(vm, "XOR",    true, false, prim_xor,    0);
-    add_word(vm, "INVERT", true, false, prim_inv,    0);
-    add_word(vm, ">R",     true, false, prim_to_r,   0);
-    add_word(vm, "R>",     true, false, prim_from_r, 0);
-    add_word(vm, "I",      true, false, prim_loop_i, 0);
-    add_word(vm, "!",      true, false, prim_store,  0);
-    add_word(vm, "@",      true, false, prim_fetch,  0);
-    add_word(vm, "ALLOT",  true, false, prim_allot,  0);
-    add_word(vm, ".",      true, false, prim_dot,    0);
-    add_word(vm, "EMIT",   true, false, prim_emit,   0);
-    add_word(vm, "CR",     true, false, prim_cr,     0);
-    add_word(vm, ".S",     true, false, prim_dots,   0);
-    add_word(vm, "WORDS",  true, false, prim_words,  0);
+    add_word(vm, "+",       true, false, prim_add,    0);
+    add_word(vm, "-",       true, false, prim_sub,    0);
+    add_word(vm, "*",       true, false, prim_mul,    0);
+    add_word(vm, "/",       true, false, prim_div,    0);
+    add_word(vm, "MOD",     true, false, prim_mod,    0);
+    add_word(vm, "DUP",     true, false, prim_dup,    0);
+    add_word(vm, "DROP",    true, false, prim_drop,   0);
+    add_word(vm, "SWAP",    true, false, prim_swap,   0);
+    add_word(vm, "OVER",    true, false, prim_over,   0);
+    add_word(vm, "ROT",     true, false, prim_rot,    0);
+    add_word(vm, "=",       true, false, prim_eq,     0);
+    add_word(vm, "<",       true, false, prim_lt,     0);
+    add_word(vm, ">",       true, false, prim_gt,     0);
+    add_word(vm, "AND",     true, false, prim_and,    0);
+    add_word(vm, "OR",      true, false, prim_or,     0);
+    add_word(vm, "XOR",     true, false, prim_xor,    0);
+    add_word(vm, "INVERT",  true, false, prim_inv,    0);
+    add_word(vm, ">R",      true, false, prim_to_r,   0);
+    add_word(vm, "R>",      true, false, prim_from_r, 0);
+    add_word(vm, "I",       true, false, prim_loop_i, 0);
+    add_word(vm, "!",       true, false, prim_store,  0);
+    add_word(vm, "@",       true, false, prim_fetch,  0);
+    add_word(vm, "ALLOT",   true, false, prim_allot,  0);
+    add_word(vm, ".",       true, false, prim_dot,    0);
+    add_word(vm, "EMIT",    true, false, prim_emit,   0);
+    add_word(vm, "CR",      true, false, prim_cr,     0);
+    add_word(vm, ".S",      true, false, prim_dots,   0);
+    add_word(vm, "WORDS",   true, false, prim_words,  0);
 
-    add_word(vm, ";",      true, true,  imm_semicolon, 0);
-    add_word(vm, "IF",     true, true,  imm_if,        0);
-    add_word(vm, "ELSE",   true, true,  imm_else,      0);
-    add_word(vm, "THEN",   true, true,  imm_then,      0);
-    add_word(vm, "BEGIN",  true, true,  imm_begin,     0);
-    add_word(vm, "UNTIL",  true, true,  imm_until,     0);
-    add_word(vm, "DO",     true, true,  imm_do,        0);
-    add_word(vm, "LOOP",   true, true,  imm_loop,      0);
+    add_word(vm, "RECURSE", true, true,  imm_recurse,   0);
+    add_word(vm, ";",       true, true,  imm_semicolon, 0);
+    add_word(vm, "IF",      true, true,  imm_if,        0);
+    add_word(vm, "ELSE",    true, true,  imm_else,      0);
+    add_word(vm, "THEN",    true, true,  imm_then,      0);
+    add_word(vm, "BEGIN",   true, true,  imm_begin,     0);
+    add_word(vm, "UNTIL",   true, true,  imm_until,     0);
+    add_word(vm, "DO",      true, true,  imm_do,        0);
+    add_word(vm, "LOOP",    true, true,  imm_loop,      0);
 }
 
 static bool run_selftest(void) {
@@ -542,19 +577,21 @@ static bool run_selftest(void) {
         ": FACTORIAL 1 SWAP 1 + 1 DO I * LOOP ;",
         ": FIB 0 1 ROT 0 DO OVER + SWAP LOOP DROP ;",
         "VARIABLE ACC 42 ACC !",
+        /* 50.000 derinlikli Tail-Call Recursion testi (Return Stack boyutu 256 olmasina ragmen tasmaz) */
+        ": TAIL-SUM ( acc n -- total ) DUP 0 = IF DROP ELSE SWAP OVER + SWAP 1 - RECURSE THEN ;",
+        "0 50000 TAIL-SUM",
         "7 SQUARE 6 FACTORIAL + 10 FIB + ACC @ +"
     };
-    for (size_t i = 0; i < 5; i++) {
+    for (size_t i = 0; i < 7; i++) {
         if (!vm_eval_line(&vm, tests[i])) return false;
     }
 
-    /* Beklenen: 49 + 720 + 55 + 42 = 866 */
-    if (vm.dsp != 1 || vm.dstack[0] != 866) {
-        fprintf(stderr, "\033[1;31m[FAIL]\033[0m VM test sonucu hatali (beklenen 866, gelen %lld)\n",
-                vm.dsp > 0 ? (long long)vm.dstack[0] : -1LL);
+    /* Stack[0] = 1250025000 (1..50000 toplami), Stack[1] = 866 */
+    if (vm.dsp != 2 || vm.dstack[0] != 1250025000LL || vm.dstack[1] != 866) {
+        fprintf(stderr, "\033[1;31m[FAIL]\033[0m VM TCO/RECURSE test hatasi (dsp=%d)\n", vm.dsp);
         return false;
     }
-    printf("\033[1;32m[PASS]\033[0m tiny-forth Bytecode VM (Compiler, DO..LOOP, Recursion/Fib, RAM) dogrulandi! (Result: 866)\n");
+    printf("\033[1;32m[PASS]\033[0m tiny-forth RECURSE + Tail-Call Optimization (50,000 depth @ 256-slot RStack) dogrulandi!\n");
     return true;
 }
 
@@ -577,7 +614,7 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    printf("\033[1;36m=== TINY-FORTH v1.0 (64-bit Dual-Stack Bytecode VM) ===\033[0m\n");
+    printf("\033[1;36m=== TINY-FORTH v1.1 (64-bit Dual-Stack Bytecode VM + TCO) ===\033[0m\n");
     printf("Type WORDS to list primitives, BYE or Ctrl+D to exit.\n");
 
     char line[1024];
